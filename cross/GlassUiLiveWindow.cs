@@ -16,8 +16,14 @@ namespace CapriDesktop
     internal sealed class GlassUiLiveWindow : Window
     {
         private readonly GlassUiLiveHome home = new GlassUiLiveHome();
+        private readonly Glass2D glass = new Glass2D();
         private readonly GlassRenderPanel panel;
         private readonly DispatcherTimer timer;
+        private SKSurface backBuffer;
+        private int bufferWidth, bufferHeight;
+        private readonly System.Diagnostics.Stopwatch perfClock = System.Diagnostics.Stopwatch.StartNew();
+        private int perfFrames;
+        private double perfTotalMs, perfSceneMs, perfSnapMs, perfBlurMs, perfTextMs, perfGradMs, perfMaxMs;
         private PointF mousePos = new PointF(0, 0);
         private bool mouseDown = false;
         private bool mousePressed = false;
@@ -43,6 +49,7 @@ namespace CapriDesktop
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             timer.Tick += (s, e) => panel.InvalidateVisual();
             timer.Start();
+            Closed += (_, _) => { timer.Stop(); backBuffer?.Dispose(); backBuffer = null; };
             
             panel.PointerMoved += OnPointerMoved;
             panel.PointerPressed += OnPointerPressed;
@@ -102,19 +109,8 @@ namespace CapriDesktop
         
         internal void RenderFrame(SKCanvas canvas, int width, int height, double now)
         {
-            var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
-            using var surface = SKSurface.Create(info);
-            if (surface == null)
-            {
-                canvas.Clear(new SKColor(40, 10, 16));
-                return;
-            }
-            
-            
-            surface.Canvas.Clear(SKColors.Transparent);
-            
-            
-            
+            if (width <= 0 || height <= 0) return;
+
             lock (inputLock)
             {
                 frameMouse = mousePos;
@@ -135,12 +131,65 @@ namespace CapriDesktop
             home.Released = frameReleased;
             home.Wheel = frameWheel;
             home.KeyDown = frameKey;
-            
-            var g = new Glass2D();
-            g.Frame(surface, home, now, 1);
 
-            using var image = surface.Snapshot();
-            canvas.DrawImage(image, 0, 0);
+            long t0 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            long t1 = t0;
+            if (GlassUiLiveRunner.UseGpu)
+            {
+                glass.Frame(canvas, home, now, 1);
+                t1 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            }
+            else
+            {
+                if (backBuffer == null || bufferWidth != width || bufferHeight != height)
+                {
+                    backBuffer?.Dispose();
+                    var info = new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
+                    backBuffer = SKSurface.Create(info);
+                    bufferWidth = width;
+                    bufferHeight = height;
+                }
+                if (backBuffer == null)
+                {
+                    canvas.Clear(new SKColor(40, 10, 16));
+                    return;
+                }
+                glass.Frame(backBuffer, home, now, 1);
+                t1 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                using var image = backBuffer.Snapshot();
+                canvas.DrawImage(image, 0, 0);
+            }
+
+            if (GlassUiLiveRunner.ShowPerf)
+            {
+                long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                double sceneMs = (t1 - t0) * toMs;
+                double snapMs = (t2 - t1) * toMs;
+                double totalMs = (t2 - t0) * toMs;
+                perfFrames++;
+                perfTotalMs += totalMs;
+                perfSceneMs += sceneMs;
+                perfSnapMs += snapMs;
+                perfBlurMs += glass.BlurTicks * toMs;
+                perfTextMs += glass.TextTicks * toMs;
+                perfGradMs += glass.GradTicks * toMs;
+                if (totalMs > perfMaxMs) perfMaxMs = totalMs;
+
+                if (perfClock.ElapsedMilliseconds >= 1000)
+                {
+                    double n = Math.Max(1, perfFrames);
+                    Console.WriteLine(
+                        $"[perf:{(GlassUiLiveRunner.UseGpu ? "gpu" : "cpu")}] {perfFrames} fps | avg {perfTotalMs / n:F1}ms (max {perfMaxMs:F1}ms) | " +
+                        $"scene {perfSceneMs / n:F1}ms [blur {perfBlurMs / n:F1}ms ({glass.BlurCalls}x), " +
+                        $"text {perfTextMs / n:F1}ms ({glass.TextCalls}x), " +
+                        $"grad {perfGradMs / n:F1}ms ({glass.GradCalls}x, max {glass.GradMaxTicks * toMs:F1}ms {glass.GradMaxInfo})] | " +
+                        $"snap+blit {perfSnapMs / n:F1}ms");
+                    perfFrames = 0;
+                    perfTotalMs = perfSceneMs = perfSnapMs = perfBlurMs = perfTextMs = perfGradMs = perfMaxMs = 0;
+                    perfClock.Restart();
+                }
+            }
         }
 
         private sealed class GlassRenderPanel : Control
@@ -207,12 +256,19 @@ namespace CapriDesktop
     
     internal static class GlassUiLiveRunner
     {
-        internal static int Run()
+        internal static bool UseGpu { get; private set; } = true;
+        internal static bool ShowPerf { get; private set; }
+
+        internal static int Run(bool useGpu = true, bool showPerf = false)
         {
-            return AppBuilder.Configure<GlassUiLiveApp>()
+            UseGpu = useGpu;
+            ShowPerf = showPerf;
+            var builder = AppBuilder.Configure<GlassUiLiveApp>()
                 .UsePlatformDetect()
-                .LogToTrace()
-                .StartWithClassicDesktopLifetime(new string[0]);
+                .LogToTrace();
+            if (!useGpu)
+                builder = builder.With(new X11PlatformOptions { RenderingMode = new[] { X11RenderingMode.Software } });
+            return builder.StartWithClassicDesktopLifetime(new string[0]);
         }
     }
 }

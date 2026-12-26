@@ -60,8 +60,10 @@ namespace CapriDesktop
             }
             if (args.Length >= 1 && args[0] == "--glass-ui-window")
             {
-                Console.WriteLine("Starting GlassUi live window on Wayland/X11...");
-                return GlassUiLiveRunner.Run();
+                bool useGpu = Array.IndexOf(args, "--no-gpu") < 0 && Array.IndexOf(args, "--software") < 0;
+                bool showPerf = Array.IndexOf(args, "--perf") >= 0;
+                Console.WriteLine($"Starting GlassUi live window on Wayland/X11 (gpu={(useGpu ? "on" : "off")})...");
+                return GlassUiLiveRunner.Run(useGpu, showPerf);
             }
             if (args.Length >= 1 && args[0] == "--glass-ui-sim")
             {

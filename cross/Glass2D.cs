@@ -13,10 +13,19 @@ namespace CapriDesktop
         private SKCanvas canvas;
         private float width, height, scale;
         private int saveDepth;
+        private float opacity = 1f;
         private Stack<StackEntry> stack = new Stack<StackEntry>();
+        private readonly Dictionary<(GlassGradient, RectangleF), SKShader> shaderCache = new Dictionary<(GlassGradient, RectangleF), SKShader>();
+        private readonly Dictionary<(GlassGradient, int, int), SKImage> repeatCache = new Dictionary<(GlassGradient, int, int), SKImage>();
+        private readonly SKPaint blitPaint = new SKPaint { IsAntialias = false };
+        internal int BlurCalls, TextCalls, GradCalls;
+        internal long BlurTicks, TextTicks, GradTicks, GradMaxTicks;
+        internal string GradMaxInfo = "";
+        internal void ResetStats() { BlurCalls = TextCalls = GradCalls = 0; BlurTicks = TextTicks = GradTicks = GradMaxTicks = 0; GradMaxInfo = ""; }
 
-        private enum StackType { Save, Clip, Opacity }
-        private struct StackEntry { public StackType Type; }
+        private enum StackType { Save, Clip, Opacity, NoOp }
+        private struct StackEntry { public StackType Type; public float Opacity; }
+        private byte MulAlpha(byte a) { return opacity >= 0.999f ? a : (byte)(a * opacity); }
 
         public override float Width => width;
         public override float Height => height;
@@ -25,13 +34,20 @@ namespace CapriDesktop
         internal void Frame(SKSurface surf, IGlassScene scene, double now, float deviceScale)
         {
             surface = surf;
-            canvas = surf.Canvas;
+            Frame(surf.Canvas, scene, now, deviceScale);
+        }
+
+        internal void Frame(SKCanvas target, IGlassScene scene, double now, float deviceScale)
+        {
+            canvas = target;
             SizeF size = scene.Size;
             width = size.Width;
             height = size.Height;
             scale = deviceScale;
             saveDepth = 0;
+            opacity = 1f;
             stack.Clear();
+            if (GlassUiLiveRunner.ShowPerf) ResetStats();
             try
             {
                 canvas.Clear(SKColors.Transparent);
@@ -78,19 +94,17 @@ namespace CapriDesktop
 
         public override void PushOpacity(float alpha)
         {
-            using (SKPaint paint = new SKPaint())
-            {
-                paint.Color = new SKColor(255, 255, 255, (byte)(alpha * 255));
-                canvas.SaveLayer(paint);
-            }
-            stack.Push(new StackEntry { Type = StackType.Opacity });
+            stack.Push(new StackEntry { Type = StackType.Opacity, Opacity = opacity });
+            opacity = Math.Clamp(opacity * alpha, 0f, 1f);
         }
 
         public override void Pop()
         {
             if (stack.Count == 0) throw new InvalidOperationException("Pop without matching Push");
+            StackEntry entry = stack.Pop();
+            if (entry.Type == StackType.Opacity) { opacity = entry.Opacity; return; }
+            if (entry.Type == StackType.NoOp) return;
             canvas.Restore();
-            stack.Pop();
         }
 
         private SKPath ToSkPath(GlassPath p)
@@ -127,10 +141,11 @@ namespace CapriDesktop
 
         public override void Fill(RectangleF r, Color c)
         {
-            if (c.A == 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0) return;
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.IsAntialias = true;
                 canvas.DrawRect(new SKRect(r.Left, r.Top, r.Right, r.Bottom), paint);
             }
@@ -138,11 +153,12 @@ namespace CapriDesktop
 
         public override void Fill(GlassPath shape, Color c)
         {
-            if (c.A == 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0) return;
             SKPath path = ToSkPath(shape);
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.IsAntialias = true;
                 canvas.DrawPath(path, paint);
             }
@@ -150,11 +166,12 @@ namespace CapriDesktop
 
         public override void Stroke(GlassPath shape, Color c, float width)
         {
-            if (c.A == 0 || width <= 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0 || width <= 0) return;
             SKPath path = ToSkPath(shape);
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.IsAntialias = true;
                 paint.Style = SKPaintStyle.Stroke;
                 paint.StrokeWidth = width;
@@ -167,10 +184,11 @@ namespace CapriDesktop
 
         public override void Line(float x1, float y1, float x2, float y2, Color c, float width)
         {
-            if (c.A == 0 || width <= 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0 || width <= 0) return;
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.IsAntialias = true;
                 paint.Style = SKPaintStyle.Stroke;
                 paint.StrokeWidth = width;
@@ -181,7 +199,8 @@ namespace CapriDesktop
 
         public override void Inset(RectangleF r, Color c, float width)
         {
-            if (c.A == 0 || width <= 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0 || width <= 0) return;
             float minDim = Math.Min(r.Width, r.Height);
             if (width * 2 >= minDim)
             {
@@ -193,7 +212,7 @@ namespace CapriDesktop
                 RectangleF inset = new RectangleF(r.X + half, r.Y + half, r.Width - width, r.Height - width);
                 using (SKPaint paint = new SKPaint())
                 {
-                    paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                    paint.Color = new SKColor(c.R, c.G, c.B, a);
                     paint.IsAntialias = true;
                     paint.Style = SKPaintStyle.Stroke;
                     paint.StrokeWidth = width;
@@ -207,23 +226,114 @@ namespace CapriDesktop
 
         public override void Fill(RectangleF r, GlassGradient g, RectangleF box)
         {
+            if (opacity <= 0.001f) return;
+            long t0 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            if (g.Repeat && r == box && r.Width >= 1 && r.Height >= 1)
+            {
+                SKImage baked = GetRepeatImage(g, box);
+                if (baked != null)
+                {
+                    blitPaint.Color = new SKColor(255, 255, 255, MulAlpha(255));
+                    canvas.DrawImage(baked, new SKRect(r.Left, r.Top, r.Right, r.Bottom), new SKSamplingOptions(SKFilterMode.Nearest), blitPaint);
+                    if (GlassUiLiveRunner.ShowPerf)
+                    {
+                        long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                        GradCalls++; GradTicks += dt;
+                        if (dt > GradMaxTicks) { GradMaxTicks = dt; GradMaxInfo = $"{r.Width:F0}x{r.Height:F0} rep-img"; }
+                    }
+                    return;
+                }
+            }
             using (SKPaint paint = new SKPaint())
             {
-                paint.Shader = MakeGradient(g, box);
+                paint.Shader = GetShader(g, box);
+                paint.Color = new SKColor(255, 255, 255, MulAlpha(255));
                 paint.IsAntialias = true;
                 canvas.DrawRect(new SKRect(r.Left, r.Top, r.Right, r.Bottom), paint);
+            }
+            if (GlassUiLiveRunner.ShowPerf)
+            {
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                GradCalls++; GradTicks += dt;
+                if (dt > GradMaxTicks) { GradMaxTicks = dt; GradMaxInfo = $"{r.Width:F0}x{r.Height:F0} {(g.Radial ? "rad" : g.Repeat ? "rep" : "lin")}"; }
+            }
+        }
+
+        private SKImage GetRepeatImage(GlassGradient g, RectangleF box)
+        {
+            int w = (int)Math.Ceiling(box.Width), h = (int)Math.Ceiling(box.Height);
+            if (w <= 0 || h <= 0 || w > 1024 || h > 1024) return null;
+            var key = (g, w, h);
+            if (repeatCache.TryGetValue(key, out SKImage cached)) return cached;
+            if (repeatCache.Count >= 128)
+            {
+                foreach (SKImage img in repeatCache.Values) img.Dispose();
+                repeatCache.Clear();
+            }
+            using (SKSurface surf = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul)))
+            {
+                if (surf == null) return null;
+                surf.Canvas.Clear(SKColors.Transparent);
+                using (SKShader shader = MakeGradient(g, new RectangleF(0, 0, box.Width, box.Height)))
+                using (SKPaint p = new SKPaint { Shader = shader })
+                    surf.Canvas.DrawRect(new SKRect(0, 0, w, h), p);
+                SKImage img = surf.Snapshot();
+                repeatCache[key] = img;
+                return img;
             }
         }
 
         public override void Fill(GlassPath shape, GlassGradient g, RectangleF box)
         {
+            if (opacity <= 0.001f) return;
+            long t0 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             SKPath path = ToSkPath(shape);
+            if (g.Repeat && box.Width >= 1 && box.Height >= 1)
+            {
+                SKImage baked = GetRepeatImage(g, box);
+                if (baked != null)
+                {
+                    canvas.Save();
+                    canvas.ClipPath(path, SKClipOperation.Intersect, true);
+                    blitPaint.Color = new SKColor(255, 255, 255, MulAlpha(255));
+                    canvas.DrawImage(baked, new SKRect(box.Left, box.Top, box.Right, box.Bottom), new SKSamplingOptions(SKFilterMode.Nearest), blitPaint);
+                    canvas.Restore();
+                    if (GlassUiLiveRunner.ShowPerf)
+                    {
+                        long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                        GradCalls++; GradTicks += dt;
+                        if (dt > GradMaxTicks) { GradMaxTicks = dt; GradMaxInfo = $"path {box.Width:F0}x{box.Height:F0} rep-img"; }
+                    }
+                    return;
+                }
+            }
             using (SKPaint paint = new SKPaint())
             {
-                paint.Shader = MakeGradient(g, box);
+                paint.Shader = GetShader(g, box);
+                paint.Color = new SKColor(255, 255, 255, MulAlpha(255));
                 paint.IsAntialias = true;
                 canvas.DrawPath(path, paint);
             }
+            if (GlassUiLiveRunner.ShowPerf)
+            {
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                GradCalls++; GradTicks += dt;
+                if (dt > GradMaxTicks) { GradMaxTicks = dt; GradMaxInfo = $"path {box.Width:F0}x{box.Height:F0} {(g.Radial ? "rad" : g.Repeat ? "rep" : "lin")}"; }
+            }
+        }
+
+        private SKShader GetShader(GlassGradient g, RectangleF box)
+        {
+            var key = (g, box);
+            if (shaderCache.TryGetValue(key, out SKShader cached)) return cached;
+            if (shaderCache.Count >= 512)
+            {
+                foreach (SKShader s in shaderCache.Values) s.Dispose();
+                shaderCache.Clear();
+            }
+            SKShader shader = MakeGradient(g, box);
+            shaderCache[key] = shader;
+            return shader;
         }
 
         private SKShader MakeGradient(GlassGradient g, RectangleF box)
@@ -264,36 +374,30 @@ namespace CapriDesktop
 
         public override void Blur(GlassPath shape, Color c, float sigma)
         {
-            if (c.A == 0 || sigma <= 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0 || sigma <= 0) return;
+            long t0 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             SKPath path = ToSkPath(shape);
-            canvas.SaveLayer(null);
+            using (SKMaskFilter filter = SKMaskFilter.CreateBlur(SKBlurStyle.Normal, sigma))
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, 255);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.IsAntialias = true;
-                paint.ImageFilter = SKImageFilter.CreateBlur(sigma, sigma);
+                paint.MaskFilter = filter;
                 canvas.DrawPath(path, paint);
             }
-            if (c.A != 255)
-            {
-                using (SKPaint alphaPaint = new SKPaint())
-                {
-                    alphaPaint.Color = new SKColor(255, 255, 255, c.A);
-                    alphaPaint.BlendMode = SKBlendMode.DstIn;
-                    canvas.DrawPaint(alphaPaint);
-                }
-            }
-            canvas.Restore();
+            if (GlassUiLiveRunner.ShowPerf) { BlurCalls++; BlurTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; }
         }
 
         public override void Image(GlassImage image, RectangleF dest, RectangleF source, float alpha)
         {
-            if (alpha <= 0 || image.Pixels == null) return;
+            float eff = alpha * opacity;
+            if (eff <= 0 || image.Pixels == null) return;
             SKRect skDest = new SKRect(dest.Left, dest.Top, dest.Right, dest.Bottom);
             SKRect skSource = new SKRect(source.Left, source.Top, source.Right, source.Bottom);
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(255, 255, 255, (byte)(alpha * 255));
+                paint.Color = new SKColor(255, 255, 255, (byte)(Math.Clamp(eff, 0f, 1f) * 255));
                 paint.IsAntialias = true;
                 paint.FilterQuality = dest.Width < source.Width || dest.Height < source.Height ? SKFilterQuality.High : SKFilterQuality.Medium;
                 canvas.DrawBitmap(image.Pixels, skSource, skDest, paint);
@@ -302,14 +406,13 @@ namespace CapriDesktop
 
         public override void Text(string text, GlassFont font, Color c, RectangleF box, GlassAlign align, int lines, bool ellipsis)
         {
-            
-            
-            
-            if (c.A == 0 || string.IsNullOrEmpty(text) || box.Width <= 0) return;
+            byte a = MulAlpha(c.A);
+            if (a == 0 || string.IsNullOrEmpty(text) || box.Width <= 0) return;
+            long t0 = GlassUiLiveRunner.ShowPerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             text = font.Shown(text);
             using (SKPaint paint = new SKPaint())
             {
-                paint.Color = new SKColor(c.R, c.G, c.B, c.A);
+                paint.Color = new SKColor(c.R, c.G, c.B, a);
                 paint.TextSize = font.Size;
                 paint.IsAntialias = true;
                 paint.Typeface = Typeface(font);
@@ -318,6 +421,7 @@ namespace CapriDesktop
                 if (font.Face == GlassFace.Title && NeedsFallback(text, paint.Typeface))
                 {
                     DrawTextWithFallback(text, font, paint, box, align);
+                    if (GlassUiLiveRunner.ShowPerf) { TextCalls++; TextTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; }
                     return;
                 }
 
@@ -337,8 +441,9 @@ namespace CapriDesktop
                     
                     
                     
-                    if (font.Spacing != 0) { DrawSpaced(text, font, paint, x, y); return; }
+                    if (font.Spacing != 0) { DrawSpaced(text, font, paint, x, y); if (GlassUiLiveRunner.ShowPerf) { TextCalls++; TextTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; } return; }
                     canvas.DrawText(text, x, y, paint);
+                    if (GlassUiLiveRunner.ShowPerf) { TextCalls++; TextTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; }
                     return;
                 }
 
@@ -359,6 +464,7 @@ namespace CapriDesktop
                     canvas.DrawText(row, x, y, paint);
                 }
             }
+            if (GlassUiLiveRunner.ShowPerf) { TextCalls++; TextTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0; }
         }
 
         
